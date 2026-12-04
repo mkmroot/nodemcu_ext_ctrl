@@ -1,11 +1,12 @@
 /**
  * NodeMCU runtime pin control
- * Flash once, then assign ON / OFF / TOGGLE / BLINK / TIMER via web or Serial.
+ * Flash once, then assign ON / OFF / TOGGLE / BLINK / TIMER via web, Serial, or MQTT.
  * Settings persist in EEPROM across reboots.
  *
  * SoftAP:  SSID "NodeMCU-Pins"  password "nodemcu123"
  * Open:    http://192.168.4.1
  * Serial:  115200 baud  (type HELP)
+ * MQTT:    needs STA WiFi + broker settings below
  */
 
 #include <Arduino.h>
@@ -13,14 +14,23 @@
 #include <ESP8266WebServer.h>
 #include <EEPROM.h>
 #include <ArduinoJson.h>
+#include <PubSubClient.h>
 
 // ---- WiFi SoftAP (change if you want) ----
 static const char* AP_SSID     = "NodeMCU-Pins";
 static const char* AP_PASSWORD = "nodemcu123";
 
-// ---- Optional join your home WiFi (leave blank to skip) ----
+// ---- Join home WiFi (required for MQTT) ----
 static const char* STA_SSID     = "";
 static const char* STA_PASSWORD = "";
+
+// ---- MQTT (leave MQTT_HOST empty to disable) ----
+static const char* MQTT_HOST     = "";  // e.g. "192.168.1.10"
+static const uint16_t MQTT_PORT  = 1883;
+static const char* MQTT_USER     = "";   // optional
+static const char* MQTT_PASS     = "";   // optional
+static const char* MQTT_DEVICE   = "nodemcu1";  // topic prefix: nodemcu1/...
+static const uint32_t MQTT_STATE_MS = 5000;     // state publish interval
 
 static const uint16_t EEPROM_SIZE  = 512;
 static const uint8_t  MAGIC        = 0xA5;
@@ -66,6 +76,20 @@ static PinConfig    configs[MAX_PINS];
 static RuntimeState states[MAX_PINS];
 static ESP8266WebServer server(80);
 static String serialLine;
+
+static WiFiClient wifiClient;
+static PubSubClient mqtt(wifiClient);
+static char topicCmd[48];
+static char topicSet[48];
+static char topicSave[48];
+static char topicState[48];
+static char topicStatus[48];
+static uint32_t lastMqttAttempt = 0;
+static uint32_t lastStatePub = 0;
+static bool mqttEnabled = false;
+
+static void publishPinsState();
+static bool applyAssign(const String& pin, const String& mode, uint32_t param);
 
 // ---------- helpers ----------
 
@@ -310,7 +334,160 @@ static bool applyAssign(const String& pin, const String& mode, uint32_t param) {
   } else {
     return false;
   }
+  publishPinsState();
   return true;
+}
+
+// ---------- MQTT ----------
+
+static void buildTopics() {
+  snprintf(topicCmd, sizeof(topicCmd), "%s/cmd", MQTT_DEVICE);
+  snprintf(topicSet, sizeof(topicSet), "%s/set/+", MQTT_DEVICE);
+  snprintf(topicSave, sizeof(topicSave), "%s/save", MQTT_DEVICE);
+  snprintf(topicState, sizeof(topicState), "%s/state", MQTT_DEVICE);
+  snprintf(topicStatus, sizeof(topicStatus), "%s/status", MQTT_DEVICE);
+}
+
+static void publishPinsState() {
+  if (!mqttEnabled || !mqtt.connected()) return;
+
+  JsonDocument doc;
+  doc["device"] = MQTT_DEVICE;
+  JsonArray arr = doc["pins"].to<JsonArray>();
+  for (size_t i = 0; i < PIN_MAP_COUNT; i++) {
+    JsonObject o = arr.add<JsonObject>();
+    o["name"] = PIN_MAP[i].name;
+    o["gpio"] = PIN_MAP[i].gpio;
+    int slot = findSlot(PIN_MAP[i].gpio);
+    if (slot >= 0 && configs[slot].active) {
+      o["mode"]  = modeName(configs[slot].mode);
+      o["param"] = configs[slot].paramMs;
+      o["level"] = states[slot].level;
+    } else {
+      o["mode"]  = "off";
+      o["param"] = 0;
+      o["level"] = false;
+    }
+  }
+  char buf[640];
+  size_t n = serializeJson(doc, buf, sizeof(buf));
+  if (n > 0 && n < sizeof(buf)) {
+    mqtt.publish(topicState, buf, false);
+  }
+  lastStatePub = millis();
+}
+
+static bool handleMqttPayload(const String& pinHint, String payload) {
+  payload.trim();
+  if (payload.length() == 0) return false;
+
+  // JSON: {"pin":"D1","mode":"blink","param":500}  (pin optional if topic has it)
+  if (payload.startsWith("{")) {
+    JsonDocument doc;
+    if (deserializeJson(doc, payload)) return false;
+    String pin  = doc["pin"] | pinHint;
+    String mode = doc["mode"] | "";
+    uint32_t param = doc["param"] | 0;
+    if (mode.length() == 0) return false;
+    return applyAssign(pin, mode, param);
+  }
+
+  // Text: "D1 BLINK 500" or (with pin in topic) "BLINK 500" / "ON" / "TOGGLE"
+  payload.toUpperCase();
+  String pin = pinHint;
+  String rest = payload;
+
+  if (pin.length() == 0) {
+    int sp = payload.indexOf(' ');
+    if (sp < 0) return false;
+    pin = payload.substring(0, sp);
+    rest = payload.substring(sp + 1);
+    rest.trim();
+  }
+
+  if (rest == "SAVE") {
+    saveConfig();
+    return true;
+  }
+
+  int sp = rest.indexOf(' ');
+  String mode = (sp < 0) ? rest : rest.substring(0, sp);
+  uint32_t param = 0;
+  if (sp >= 0) param = rest.substring(sp + 1).toInt();
+  mode.toLowerCase();
+  return applyAssign(pin, mode, param);
+}
+
+static void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg;
+  msg.reserve(length + 1);
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+
+  String t(topic);
+  Serial.printf("MQTT %s <= %s\n", topic, msg.c_str());
+
+  if (t == topicSave) {
+    saveConfig();
+    publishPinsState();
+    return;
+  }
+
+  // nodemcu1/set/D1
+  String prefix = String(MQTT_DEVICE) + "/set/";
+  if (t.startsWith(prefix)) {
+    String pin = t.substring(prefix.length());
+    handleMqttPayload(pin, msg);
+    return;
+  }
+
+  // nodemcu1/cmd
+  if (t == topicCmd) {
+    handleMqttPayload("", msg);
+  }
+}
+
+static void mqttReconnect() {
+  if (!mqttEnabled) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqtt.connected()) return;
+
+  uint32_t now = millis();
+  if (now - lastMqttAttempt < 5000) return;
+  lastMqttAttempt = now;
+
+  String clientId = String(MQTT_DEVICE) + "-" + String(ESP.getChipId(), HEX);
+  Serial.printf("MQTT connect %s:%u as %s ... ", MQTT_HOST, MQTT_PORT, clientId.c_str());
+
+  bool ok;
+  if (MQTT_USER[0] != '\0') {
+    ok = mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS, topicStatus, 0, true, "offline");
+  } else {
+    ok = mqtt.connect(clientId.c_str(), topicStatus, 0, true, "offline");
+  }
+
+  if (!ok) {
+    Serial.printf("fail rc=%d\n", mqtt.state());
+    return;
+  }
+
+  mqtt.publish(topicStatus, "online", true);
+  mqtt.subscribe(topicCmd);
+  mqtt.subscribe(topicSet);
+  mqtt.subscribe(topicSave);
+  Serial.println(F("OK"));
+  publishPinsState();
+}
+
+static void serviceMqtt() {
+  if (!mqttEnabled) return;
+  if (!mqtt.connected()) {
+    mqttReconnect();
+    return;
+  }
+  mqtt.loop();
+  if (millis() - lastStatePub >= MQTT_STATE_MS) {
+    publishPinsState();
+  }
 }
 
 static const char INDEX_HTML[] PROGMEM = R"HTML(
@@ -348,12 +525,12 @@ static const char INDEX_HTML[] PROGMEM = R"HTML(
 <body>
 <header>
   <h1>NodeMCU Pins</h1>
-  <p class="sub">Assign toggle / blink / timer without reflashing. Changes apply immediately; tap Save to keep after reboot.</p>
+  <p class="sub">Assign toggle / blink / timer without reflashing. Web, Serial, or MQTT. Tap Save to keep after reboot.</p>
 </header>
 <main id="list"></main>
 <footer>
   <button class="sec" onclick="save()">Save to EEPROM</button>
-  <div style="margin-top:.75rem">SoftAP · Serial HELP for commands</div>
+  <div style="margin-top:.75rem">SoftAP · Serial HELP · MQTT {device}/set/Dx</div>
 </footer>
 <script>
 async function refresh(){
@@ -458,6 +635,10 @@ static void printHelp() {
   Serial.println(F("  SET D1 BLINK 500"));
   Serial.println(F("  SET D2 TIMER 10000"));
   Serial.println(F("  SET D4 TOGGLE"));
+  if (mqttEnabled) {
+    Serial.printf("MQTT topics: %s/cmd  %s/set/<Dx>  %s/save  %s/state\n",
+                  MQTT_DEVICE, MQTT_DEVICE, MQTT_DEVICE, MQTT_DEVICE);
+  }
 }
 
 static void printList() {
@@ -524,6 +705,7 @@ static void handleSerialLine(String line) {
     int gpio = findGpioByName(pin);
     if (gpio < 0) { Serial.println(F("ERR pin")); return; }
     clearPin(gpio);
+    publishPinsState();
     Serial.println(F("OK"));
     return;
   }
@@ -583,6 +765,18 @@ void setup() {
     }
   }
 
+  mqttEnabled = (MQTT_HOST[0] != '\0' && STA_SSID[0] != '\0');
+  if (mqttEnabled) {
+    buildTopics();
+    mqtt.setServer(MQTT_HOST, MQTT_PORT);
+    mqtt.setCallback(mqttCallback);
+    mqtt.setBufferSize(768);
+    Serial.printf("MQTT broker %s:%u device=%s\n", MQTT_HOST, MQTT_PORT, MQTT_DEVICE);
+    mqttReconnect();
+  } else {
+    Serial.println(F("MQTT disabled (set STA_SSID + MQTT_HOST)"));
+  }
+
   setupWeb();
   printHelp();
 }
@@ -591,4 +785,5 @@ void loop() {
   server.handleClient();
   servicePins();
   serviceSerial();
+  serviceMqtt();
 }
